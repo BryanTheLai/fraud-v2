@@ -1053,10 +1053,12 @@ def _cockpit_decision_rail(
       <table><tbody>
         <tr><td>Scenario</td><td>{escape(scenario.title)}</td></tr>
         <tr><td>Expected label</td><td>{escape(scenario.expected_label)}</td></tr>
-        <tr><td>Rules score</td><td>{decision.risk_score}</td></tr>
+        <tr><td>Final score</td><td>{decision.risk_score}</td></tr>
+        <tr><td>Rules / graph / gateway</td><td>{decision.score_breakdown.rules_score} / {decision.score_breakdown.graph_score} / {decision.score_breakdown.gateway_score}</td></tr>
         <tr><td>Simulation score</td><td>{simulation.score}</td></tr>
         <tr><td>Policy</td><td>{escape(decision.policy_version)}</td></tr>
         <tr><td>Model</td><td>{escape(decision.model_version or "n/a")}</td></tr>
+        <tr><td>Execution mode</td><td>{escape(decision.action_execution_mode.value)}</td></tr>
         <tr><td>Trace</td><td>{escape(str(decision.reasoning_trace_id)[:8])}</td></tr>
       </tbody></table>
     </section>"""
@@ -1513,15 +1515,17 @@ def _feature_table(decision: DecisionResponse) -> str:
     rows = []
     for name, value in decision.feature_vector.values.items():
         freshness = decision.feature_vector.freshness.get(name)
+        version = decision.feature_vector.definition_versions.get(name, "n/a")
         rows.append(
             "<tr>"
             f"<td>{escape(name)}</td>"
             f"<td>{escape(str(value))}</td>"
             f"<td>{escape(freshness.value if freshness else 'n/a')}</td>"
+            f"<td>{escape(version)}</td>"
             "</tr>"
         )
     return (
-        "<table><thead><tr><th>Feature</th><th>Value</th><th>Freshness</th></tr></thead><tbody>"
+        "<table><thead><tr><th>Feature</th><th>Value</th><th>Freshness</th><th>Definition</th></tr></thead><tbody>"
         + "".join(rows)
         + "</tbody></table>"
     )

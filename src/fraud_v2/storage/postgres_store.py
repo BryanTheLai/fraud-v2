@@ -145,7 +145,7 @@ class PostgresStore:
         self, event: EventEnvelope, outbox_topic: str | None = "fraud.events"
     ) -> EventEnvelope:
         event_json = event.model_dump_json()
-        payload_hash = hashlib.sha256(event_json.encode("utf-8")).hexdigest()
+        payload_hash = hashlib.sha256(event.idempotency_payload_json().encode("utf-8")).hexdigest()
         with self._connect() as conn:
             existing = conn.execute(
                 """
@@ -156,11 +156,26 @@ class PostgresStore:
                 (event.idempotency_key,),
             ).fetchone()
             if existing:
+                existing_event_json = str(existing["event_json"])
+                existing_event = EventEnvelope.model_validate_json(existing_event_json)
                 if str(existing["payload_hash"]) != payload_hash:
-                    raise DuplicatePayloadConflict(
-                        f"idempotency key conflict: {event.idempotency_key}"
+                    if (
+                        existing_event.idempotency_payload_json()
+                        != event.idempotency_payload_json()
+                    ):
+                        raise DuplicatePayloadConflict(
+                            f"idempotency key conflict: {event.idempotency_key}"
+                        )
+                    conn.execute(
+                        """
+                        update events
+                        set payload_hash = %s
+                        where idempotency_key = %s
+                        """,
+                        (payload_hash, event.idempotency_key),
                     )
-                return EventEnvelope.model_validate_json(str(existing["event_json"]))
+                    return existing_event
+                return existing_event
             conn.execute(
                 """
                 insert into events(

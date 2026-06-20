@@ -19,6 +19,12 @@ def test_synthetic_generator_is_deterministic() -> None:
     second = SyntheticFraudGenerator(seed=1).generate(users=20)
 
     assert [event.event_id for event in first.events] == [event.event_id for event in second.events]
+    assert [event.received_at for event in first.events] == [
+        event.received_at for event in second.events
+    ]
+    assert [event.model_dump_json() for event in first.events] == [
+        event.model_dump_json() for event in second.events
+    ]
 
 
 def test_synthetic_generator_covers_required_events() -> None:
@@ -29,6 +35,17 @@ def test_synthetic_generator_covers_required_events() -> None:
     assert EventType.DEVICE_OBSERVED in event_types
     assert EventType.PAYMENT_ATTEMPTED in event_types
     assert EventType.LABEL_CREATED in event_types
+
+
+def test_synthetic_write_jsonl_is_stable(tmp_path) -> None:  # type: ignore[no-untyped-def]
+    path = tmp_path / "events.jsonl"
+
+    SyntheticFraudGenerator(seed=7).generate(users=30).write_jsonl(path)
+    first = path.read_text(encoding="utf-8")
+    SyntheticFraudGenerator(seed=7).generate(users=30).write_jsonl(path)
+    second = path.read_text(encoding="utf-8")
+
+    assert second == first
 
 
 def test_synthetic_generator_covers_plausible_edge_case_profiles() -> None:

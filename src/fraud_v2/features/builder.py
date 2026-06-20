@@ -1,10 +1,18 @@
 from __future__ import annotations
 
-from datetime import timedelta
+from collections.abc import Iterable
+from datetime import UTC, datetime, timedelta
 
 from fraud_v2.domain.decisions import FeatureVector
 from fraud_v2.domain.entities import EntityRef
-from fraud_v2.domain.enums import EntityType, EventType, FeatureFreshnessStatus, LabelValue
+from fraud_v2.domain.enums import (
+    EntityType,
+    EventType,
+    FeatureFreshnessStatus,
+    GatewaySignalStatus,
+    GatewaySignalType,
+    LabelValue,
+)
 from fraud_v2.domain.events import (
     ApplicationSubmitted,
     BehavioralSignalObserved,
@@ -12,15 +20,18 @@ from fraud_v2.domain.events import (
     ChargebackReceived,
     DeviceObserved,
     EventEnvelope,
+    GatewaySignalObserved,
     LabelCreated,
     LoginAttempt,
     PaymentAttempted,
 )
+from fraud_v2.features.registry import FeatureValue, default_feature_registry
 
 
 class FeatureBuilder:
     def __init__(self, events: list[EventEnvelope]) -> None:
         self.events = sorted(events, key=lambda event: event.occurred_at)
+        self.registry = default_feature_registry()
 
     def build(self, target: EntityRef, as_of) -> FeatureVector:  # type: ignore[no-untyped-def]
         user_id = target.entity_id
@@ -96,6 +107,21 @@ class FeatureBuilder:
             )
             for event in user_events
         )
+        latest_gateway_signals = self._latest_gateway_signals(user_events)
+        active_gateway_signals = self._active_gateway_signals(
+            latest_gateway_signals.values(), as_of=as_of
+        )
+        gateway_review_required = any(
+            signal.status == GatewaySignalStatus.REVIEW for signal in active_gateway_signals
+        )
+        gateway_deny_flag = any(
+            signal.status == GatewaySignalStatus.DENY for signal in active_gateway_signals
+        )
+        consortium_known_bad_identifier = any(
+            signal.signal_type == GatewaySignalType.CONSORTIUM
+            and bool(signal.signal_values.get("known_bad_identifier"))
+            for signal in active_gateway_signals
+        )
 
         values: dict[str, float | int | str | bool] = {
             "failed_login_count_3m": failed_login_count_3m,
@@ -110,16 +136,57 @@ class FeatureBuilder:
             "latest_device_known": latest_device is not None,
             "declared_income_leading_digit": declared_income_leading_digit,
             "benford_declared_income_deviation": benford_declared_income_deviation,
+            "gateway_review_required": gateway_review_required,
+            "gateway_deny_flag": gateway_deny_flag,
+            "consortium_known_bad_identifier": consortium_known_bad_identifier,
         }
         freshness = {name: FeatureFreshnessStatus.FRESH for name in values}
+        definition_versions = {
+            name: self.registry.definition(name).definition_version
+            for name in values
+            if name in self.registry.definitions
+        }
+        gateway_feature_names = (
+            "gateway_review_required",
+            "gateway_deny_flag",
+            "consortium_known_bad_identifier",
+        )
+        for feature_name in gateway_feature_names:
+            freshness[feature_name] = self._gateway_feature_freshness(
+                latest_gateway_signals=latest_gateway_signals,
+                as_of=as_of,
+                signal_type=(
+                    GatewaySignalType.CONSORTIUM
+                    if feature_name == "consortium_known_bad_identifier"
+                    else None
+                ),
+            )
         if target.entity_type != EntityType.USER:
             freshness["target_entity_type"] = FeatureFreshnessStatus.DEGRADED
+        feature_values = [
+            FeatureValue(
+                feature_name=name,
+                entity_ref=target,
+                as_of=as_of,
+                value=value,
+                freshness_status=freshness[name],
+                source_event_ids=self._source_event_ids_for_feature(user_events, name),
+                source_window_start=self._source_window_start(as_of, name),
+                source_window_end=as_of,
+                definition_version=definition_versions.get(name, "unversioned"),
+                computed_at=as_of if as_of.tzinfo is not None else as_of.replace(tzinfo=UTC),
+            )
+            for name, value in values.items()
+        ]
         return FeatureVector(
             target_entity=target,
             as_of=as_of,
             values=values,
             freshness=freshness,
             source_event_ids=[str(event.event_id) for event in user_events[-50:]],
+            feature_set_version=self.registry.feature_set_version,
+            definition_versions=definition_versions,
+            feature_values=feature_values,
         )
 
     def _latest_device(self, events: list[EventEnvelope]) -> str | None:
@@ -176,3 +243,76 @@ class FeatureBuilder:
             ref.entity_type == EntityType.DEVICE and ref.entity_id == device_id
             for ref in event.entity_refs
         )
+
+    def _latest_gateway_signals(
+        self, events: list[EventEnvelope]
+    ) -> dict[tuple[str, GatewaySignalType], GatewaySignalObserved]:
+        latest: dict[tuple[str, GatewaySignalType], GatewaySignalObserved] = {}
+        for event in events:
+            payload = event.payload
+            if isinstance(payload, GatewaySignalObserved):
+                latest[(payload.provider, payload.signal_type)] = payload
+        return latest
+
+    def _active_gateway_signals(
+        self, signals: Iterable[GatewaySignalObserved], *, as_of: datetime
+    ) -> list[GatewaySignalObserved]:
+        return [
+            signal for signal in signals if signal.expires_at is None or signal.expires_at >= as_of
+        ]
+
+    def _gateway_feature_freshness(
+        self,
+        *,
+        latest_gateway_signals: dict[tuple[str, GatewaySignalType], GatewaySignalObserved],
+        as_of: datetime,
+        signal_type: GatewaySignalType | None,
+    ) -> FeatureFreshnessStatus:
+        signals = [
+            signal
+            for signal in latest_gateway_signals.values()
+            if signal_type is None or signal.signal_type == signal_type
+        ]
+        if not signals:
+            return FeatureFreshnessStatus.FRESH
+        if any(signal.expires_at is not None and signal.expires_at < as_of for signal in signals):
+            return FeatureFreshnessStatus.STALE
+        if any(
+            signal.status in {GatewaySignalStatus.TIMEOUT, GatewaySignalStatus.UNAVAILABLE}
+            for signal in signals
+        ):
+            return FeatureFreshnessStatus.DEGRADED
+        if any(signal.status == GatewaySignalStatus.STALE for signal in signals):
+            return FeatureFreshnessStatus.STALE
+        if any(
+            signal.status
+            in {
+                GatewaySignalStatus.MALFORMED,
+                GatewaySignalStatus.RATE_LIMITED,
+                GatewaySignalStatus.PERMISSION_DENIED,
+            }
+            for signal in signals
+        ):
+            return FeatureFreshnessStatus.DEGRADED
+        return FeatureFreshnessStatus.FRESH
+
+    def _source_event_ids_for_feature(
+        self, events: list[EventEnvelope], feature_name: str
+    ) -> list[str]:
+        if feature_name not in self.registry.definitions:
+            return []
+        definition = self.registry.definition(feature_name)
+        event_ids = [
+            str(event.event_id)
+            for event in events
+            if event.event_type in definition.source_event_types
+        ]
+        return event_ids[-20:]
+
+    def _source_window_start(self, as_of, feature_name: str):  # type: ignore[no-untyped-def]
+        if feature_name not in self.registry.definitions:
+            return None
+        window_seconds = self.registry.definition(feature_name).source_window_seconds
+        if window_seconds is None:
+            return None
+        return as_of - timedelta(seconds=window_seconds)

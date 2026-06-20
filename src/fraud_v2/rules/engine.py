@@ -70,6 +70,30 @@ class RuleEngine:
             100,
             "This user already has a confirmed fraud label.",
         )
+        self._add_if(
+            signals,
+            self._truthy(values.get("gateway_review_required", False)),
+            "GATEWAY_REVIEW_REQUIRED",
+            20,
+            "Gateway checks require review before a clean decision.",
+            source="gateway",
+        )
+        self._add_if(
+            signals,
+            self._truthy(values.get("gateway_deny_flag", False)),
+            "GATEWAY_DENY_SIGNAL",
+            55,
+            "Gateway checks reported a deny-style outcome.",
+            source="gateway",
+        )
+        self._add_if(
+            signals,
+            self._truthy(values.get("consortium_known_bad_identifier", False)),
+            "CONSORTIUM_KNOWN_BAD_IDENTIFIER",
+            60,
+            "A consortium-style signal flagged a known bad identifier.",
+            source="gateway",
+        )
         if graph_distance == 1:
             signals.append(
                 RiskSignal(
@@ -99,10 +123,12 @@ class RuleEngine:
         code: str,
         severity: int,
         safe_reason: str,
+        *,
+        source: str = "rules",
     ) -> None:
         if condition:
             signals.append(
-                RiskSignal(code=code, severity=severity, safe_reason=safe_reason, source="rules")
+                RiskSignal(code=code, severity=severity, safe_reason=safe_reason, source=source)
             )
 
     def _number(self, value: float | int | str | bool) -> float:

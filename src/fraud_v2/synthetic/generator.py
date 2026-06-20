@@ -423,6 +423,7 @@ class SyntheticFraudGenerator:
             event_id=event_id,
             event_type=event_type,
             occurred_at=occurred_at,
+            received_at=occurred_at,
             idempotency_key=idempotency_key,
             entity_refs=entity_refs,
             payload=payload,

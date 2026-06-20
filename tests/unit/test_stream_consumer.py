@@ -112,7 +112,11 @@ def test_stream_consumer_does_not_commit_idempotency_conflict(tmp_path) -> None:
     store = SQLiteStore(tmp_path / "fraud.sqlite")
     event = _event()
     store.add_event(event, outbox_topic=None)
-    conflicting_event = event.model_copy(update={"event_id": uuid4()})
+    conflicting_event = event.model_copy(
+        update={
+            "payload": event.payload.model_copy(update={"user_agent_family": "conflicting-agent"})
+        }
+    )
     consumer = FakeConsumer([FakeMessage(conflicting_event.model_dump_json())])
 
     report = StreamIngestionWorker(

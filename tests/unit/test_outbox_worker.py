@@ -1,3 +1,8 @@
+import hashlib
+import sqlite3
+from datetime import UTC, datetime
+from uuid import uuid4
+
 import pytest
 
 from fraud_v2.storage.sqlite_store import SQLiteStore
@@ -18,6 +23,66 @@ def test_sqlite_store_enqueues_one_outbox_message_per_new_event(tmp_path) -> Non
     store.add_event(event)
 
     assert store.outbox_counts() == {"PENDING": 1}
+
+
+def test_sqlite_store_treats_received_at_only_drift_as_idempotent(tmp_path) -> None:  # type: ignore[no-untyped-def]
+    store = SQLiteStore(tmp_path / "fraud.sqlite")
+    event = SyntheticFraudGenerator().generate(users=10).events[0]
+    duplicate = event.model_copy(
+        update={
+            "event_id": uuid4(),
+            "received_at": datetime(2026, 5, 12, tzinfo=UTC),
+        }
+    )
+
+    stored = store.add_event(event)
+    replayed = store.add_event(duplicate)
+
+    assert replayed == stored
+    assert len(store.list_events()) == 1
+    assert store.outbox_counts() == {"PENDING": 1}
+
+
+def test_sqlite_store_accepts_legacy_full_payload_hash_for_same_event(tmp_path) -> None:  # type: ignore[no-untyped-def]
+    db_path = tmp_path / "fraud.sqlite"
+    store = SQLiteStore(db_path)
+    event = SyntheticFraudGenerator().generate(users=10).events[0]
+    legacy_copy = event.model_copy(
+        update={
+            "received_at": datetime(2026, 5, 12, tzinfo=UTC),
+        }
+    )
+    legacy_hash = hashlib.sha256(legacy_copy.model_dump_json().encode("utf-8")).hexdigest()
+
+    with sqlite3.connect(db_path) as conn:
+        conn.execute(
+            """
+            insert into events(
+              event_id, event_type, occurred_at, idempotency_key, payload_hash, event_json
+            )
+            values (?, ?, ?, ?, ?, ?)
+            """,
+            (
+                str(legacy_copy.event_id),
+                legacy_copy.event_type.value,
+                legacy_copy.occurred_at.isoformat(),
+                legacy_copy.idempotency_key,
+                legacy_hash,
+                legacy_copy.model_dump_json(),
+            ),
+        )
+
+    replayed = store.add_event(event)
+
+    assert replayed.idempotency_key == event.idempotency_key
+    assert len(store.list_events()) == 1
+    with sqlite3.connect(db_path) as conn:
+        payload_hash = conn.execute(
+            "select payload_hash from events where idempotency_key = ?",
+            (event.idempotency_key,),
+        ).fetchone()[0]
+    expected_hash = hashlib.sha256(event.idempotency_payload_json().encode("utf-8")).hexdigest()
+    assert payload_hash == expected_hash
 
 
 def test_outbox_worker_publishes_pending_messages(tmp_path) -> None:  # type: ignore[no-untyped-def]

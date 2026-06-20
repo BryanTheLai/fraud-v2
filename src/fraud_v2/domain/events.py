@@ -1,14 +1,23 @@
 from __future__ import annotations
 
+import json
 from datetime import UTC, datetime
 from decimal import Decimal
-from typing import Annotated, Literal
+from typing import Annotated, Any, Literal
 from uuid import UUID, uuid4
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from fraud_v2.domain.entities import EntityRef
-from fraud_v2.domain.enums import EventType, FraudTypology, LabelValue, PaymentRail, ReviewOutcome
+from fraud_v2.domain.enums import (
+    EventType,
+    FraudTypology,
+    GatewaySignalStatus,
+    GatewaySignalType,
+    LabelValue,
+    PaymentRail,
+    ReviewOutcome,
+)
 
 
 class ApplicationSubmitted(BaseModel):
@@ -31,6 +40,23 @@ class DeviceObserved(BaseModel):
     user_agent_family: str
     timezone_offset_minutes: int
     emulator_flag: bool = False
+
+
+class GatewaySignalObserved(BaseModel):
+    event_type: Literal[EventType.GATEWAY_SIGNAL_OBSERVED] = EventType.GATEWAY_SIGNAL_OBSERVED
+    provider: str
+    signal_type: GatewaySignalType
+    status: GatewaySignalStatus
+    confidence: float | None = Field(default=None, ge=0.0, le=1.0)
+    observed_at: datetime
+    expires_at: datetime | None = None
+    raw_reference: str | None = None
+    safe_summary: str
+    blocked_reason: str | None = None
+    permitted_use: Literal["LOCAL_SYNTHETIC_ONLY", "PUBLIC_DATA", "PRODUCTION_APPROVED"] = (
+        "LOCAL_SYNTHETIC_ONLY"
+    )
+    signal_values: dict[str, str | int | float | bool | None] = Field(default_factory=dict)
 
 
 class CameraMetadataObserved(BaseModel):
@@ -110,6 +136,7 @@ class LabelCreated(BaseModel):
 CanonicalPayload = Annotated[
     ApplicationSubmitted
     | DeviceObserved
+    | GatewaySignalObserved
     | CameraMetadataObserved
     | LoginAttempt
     | BehavioralSignalObserved
@@ -139,3 +166,9 @@ class EventEnvelope(BaseModel):
         if self.payload.event_type != self.event_type:
             raise ValueError("payload event_type must match envelope event_type")
         return self
+
+    def idempotency_payload(self) -> dict[str, Any]:
+        return self.model_dump(mode="json", exclude={"event_id", "received_at"})
+
+    def idempotency_payload_json(self) -> str:
+        return json.dumps(self.idempotency_payload(), sort_keys=True, separators=(",", ":"))

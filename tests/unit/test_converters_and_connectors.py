@@ -8,8 +8,9 @@ from fraud_v2.connectors.mock_vendors import (
     MockKycConnector,
 )
 from fraud_v2.connectors.signal_lab import LocalCameraMetadataAnalyzer, LocalPublicKybConnector
+from fraud_v2.converters.gateway_signals import GatewaySignalConverter, default_gateway_entity_refs
 from fraud_v2.converters.raw_events import RawConversionError, RawEventConverter
-from fraud_v2.domain.enums import EventType, PaymentRail
+from fraud_v2.domain.enums import EventType, GatewaySignalStatus, GatewaySignalType, PaymentRail
 
 
 def test_application_converter_builds_canonical_event() -> None:
@@ -97,10 +98,29 @@ def test_mock_connectors_emit_safe_synthetic_signals() -> None:
     device = MockDeviceIntelConnector().inspect("dev_emulator", "Android Emulator")
     consortium = MockConsortiumConnector().lookup("bad_payee")
 
-    assert kyc.signals["synthetic_identity_hint"] is True
-    assert device.signals["emulator_hint"] is True
-    assert consortium.signals["known_bad_identifier"] is True
-    assert "Mock" in kyc.safe_reason
+    assert kyc.signal_values["synthetic_identity_hint"] is True
+    assert device.signal_values["emulator_hint"] is True
+    assert consortium.signal_values["known_bad_identifier"] is True
+    assert kyc.signal_type == GatewaySignalType.KYC
+    assert consortium.status == GatewaySignalStatus.DENY
+    assert "Mock" in kyc.safe_summary
+
+
+def test_gateway_signal_converter_builds_canonical_event() -> None:
+    event = GatewaySignalConverter().to_event(
+        provider="mock_kyc",
+        signal_type=GatewaySignalType.KYC,
+        status=GatewaySignalStatus.REVIEW,
+        safe_summary="Document reuse pattern detected.",
+        entity_refs=default_gateway_entity_refs(user_id="user_123", device_id="dev_123"),
+        signal_values={"document_reuse": True},
+        confidence=0.74,
+    )
+
+    assert event.event_type == EventType.GATEWAY_SIGNAL_OBSERVED
+    assert event.payload.signal_type == GatewaySignalType.KYC
+    assert event.payload.status == GatewaySignalStatus.REVIEW
+    assert event.entity_refs[0].entity_id == "user_123"
 
 
 def test_signal_lab_connectors_are_local_and_review_oriented() -> None:

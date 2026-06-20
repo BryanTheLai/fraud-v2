@@ -28,6 +28,9 @@ def test_api_generate_and_score(tmp_path) -> None:  # type: ignore[no-untyped-de
     assert response.status_code == 200
     body = response.json()
     assert body["risk_score"] >= 80
+    assert body["score_breakdown"]["final_score"] == body["risk_score"]
+    assert body["action_execution_mode"] == "SIMULATED"
+    assert body["simulated_action_only"] is True
 
     cases = client.get("/v1/review/cases", headers=headers)
     assert cases.status_code == 200
@@ -108,6 +111,23 @@ def test_api_generate_and_score(tmp_path) -> None:  # type: ignore[no-untyped-de
 
     reset = client.post("/demo/reset", follow_redirects=False)
     assert reset.status_code == 303
+
+    app.dependency_overrides.clear()
+
+
+def test_api_generate_is_idempotent_on_seeded_store(tmp_path) -> None:  # type: ignore[no-untyped-def]
+    db = SQLiteStore(tmp_path / "api.sqlite")
+    app.dependency_overrides[store] = lambda: db
+    client = TestClient(app)
+    headers = {"Authorization": "Bearer dev-token-change-me"}
+
+    first = client.post("/v1/synthetic/generate?users=30", headers=headers)
+    second = client.post("/v1/synthetic/generate?users=30", headers=headers)
+
+    assert first.status_code == 200
+    assert second.status_code == 200
+    assert second.json() == first.json()
+    assert len(db.list_events()) == first.json()["events"]
 
     app.dependency_overrides.clear()
 
